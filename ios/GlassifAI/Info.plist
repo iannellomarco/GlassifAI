@@ -53,6 +53,7 @@
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
+		<string>bluetooth-central</string>
 		<string>bluetooth-peripheral</string>
 		<string>external-accessory</string>
 	</array>
@@ -60,6 +61,12 @@
 	<string>GlassifAI uses Bluetooth to receive camera frames from your Meta glasses.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
 	<string>GlassifAI uses the glasses connection while you ask ChatGPT about what you see.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>GlassifAI uses the local network to receive the camera stream from your Meta glasses over Wi-Fi.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_bonjour._tcp</string>
+	</array>
 	<key>UISupportedExternalAccessoryProtocols</key>
 	<array>
 		<string>com.meta.ar.wearable</string>

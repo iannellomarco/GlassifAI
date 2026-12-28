@@ -47,7 +47,7 @@ The central design constraint is simple: normal operation must not require a Mac
 | Authentication | Device-code login, polling, token exchange, refresh, model discovery, logout | `Runtime/ChatGPTAuthSession.swift` |
 | Token storage | This-device-only Keychain persistence | `Runtime/ChatGPTKeychain.swift` |
 | Voice session | Audio session, peer connection, data channel, captions, interruption, teardown | `Runtime/GlassifAIRealtimeSession.swift` |
-| Glasses gestures | Capability-free DAT state session that maps fixed temple transitions to microphone mute and call end | `Runtime/GlassesGestureSession.swift` |
+| Glasses gestures | Maps camera stream state changes to microphone mute and call end | `Runtime/GlassesGestureSession.swift` |
 | Native bridge | Codex request construction, realtime call creation, sideband lifecycle, event queue | `native/GlassifAICodexBridge/src/lib.rs` |
 | iPhone camera | Camera authorization, capture session, throttled JPEG production | `Runtime/GlassifAICamera.swift` |
 | Glasses camera | DAT registration, camera permission, stream decoding, throttled JPEG production | `ViewModels/StreamSessionViewModel.swift` |
@@ -70,13 +70,13 @@ The central design constraint is simple: normal operation must not require a Mac
 
 ## Hands-free active-call controls
 
-GlassifAI starts a capability-free `DeviceStateSession` alongside an active glasses call and subscribes to `WearablesInterface.addDeviceSessionStateListener`.
+GlassifAI opens one DAT `DeviceSession` and attaches the glasses camera once the session is ready. An active voice call observes the same camera stream.
 
-Meta DAT exposes resulting session states, not raw gesture events:
+GlassifAI uses these camera stream state transitions:
 
 ```text
-running → paused   temple tap   → toggle microphone mute
-paused → running   temple tap   → toggle microphone mute
+streaming → paused   temple tap   → toggle microphone mute
+paused → streaming   temple tap   → toggle microphone mute
 active → stopped   long press, doff, fold, or link loss → end call
 ```
 

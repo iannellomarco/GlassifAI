@@ -37,10 +37,8 @@ struct RegistrationView: View {
             // Pass the callback URL to the DAT SDK for processing
             // This handles registration completion and permission grant responses
             _ = try await Wearables.shared.handleUrl(url)
-          } catch let error as RegistrationError {
-            viewModel.showError(error.description)
           } catch {
-            viewModel.showError("Unknown error: \(error.localizedDescription)")
+            viewModel.showError(error.localizedDescription)
           }
         }
       }

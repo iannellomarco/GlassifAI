@@ -5,7 +5,7 @@
 <p align="center">
   <a href="https://github.com/iannellomarco/GlassifAI/stargazers"><img src="https://img.shields.io/github/stars/iannellomarco/GlassifAI?style=for-the-badge&color=7c5cff" alt="GitHub stars" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-61efff?style=for-the-badge" alt="MIT License" /></a>
-  <img src="https://img.shields.io/badge/iOS-17%2B-111827?style=for-the-badge&logo=apple" alt="iOS 17 or newer" />
+  <img src="https://img.shields.io/badge/iOS-17.2%2B-111827?style=for-the-badge&logo=apple" alt="iOS 17.2 or newer" />
   <img src="https://img.shields.io/badge/API_key-not_required-0f766e?style=for-the-badge" alt="No API key required" />
 </p>
 
@@ -55,7 +55,7 @@ The embedded bridge uses pinned OpenAI Codex `0.149` realtime primitives. Swift 
 
 ## Requirements
 
-- iPhone running iOS 17 or newer
+- iPhone running iOS 17.2 or newer
 - Xcode 27 beta for the verified development setup
 - Rust stable with iOS targets (only when rebuilding the embedded bridge)
 - ChatGPT account with eligible Codex and voice access

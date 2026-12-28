@@ -5,12 +5,12 @@ The repository contains all source needed to reproduce the app, including the pi
 ## Prerequisites
 
 - macOS on Apple silicon for the verified path
-- Xcode 27 beta or a compatible newer Xcode
+- Xcode 26.4 or newer
 - an Apple Developer signing team for physical-device installation
 - Rust stable and `rustup`
 - Git LFS is not required
 
-The app targets iOS 17 or newer.
+The app targets iOS 17.2 or newer and uses Meta Wearables DAT 1.2.0.
 
 ## 1. Clone
 
@@ -129,13 +129,13 @@ xcodebuild -project ios/GlassifAI.xcodeproj \
 
 1. Pair and register the glasses, then select **Glasses** in GlassifAI.
 2. Start a voice call from the iPhone.
-3. Confirm logs show `audio routed to Bluetooth HFP` and `glasses gesture session started`.
+3. Confirm the glasses preview is live and the logs show `audio routed to Bluetooth HFP`.
 4. Tap the temple once. The app should show **Mic muted** and stop sending microphone audio.
 5. Tap again. The app should return to **Listening** without reconnecting the call.
 6. Long-press the temple. The call should end.
 7. Repeat with doff/fold. It should also end because DAT reports the same `stopped` state.
 
-Cold start is intentionally outside this check: the DAT session and microphone are not active until the user starts a call from the phone.
+Start the voice call from the phone before testing the microphone controls. Glasses gestures are interpreted from the active camera stream.
 
 ## Common failures
 

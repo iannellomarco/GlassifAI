@@ -3,7 +3,6 @@ import SwiftUI
 import UIKit
 
 struct StreamSessionView: View {
-  let wearables: WearablesInterface?
   private let wearablesViewModel: WearablesViewModel?
   @StateObject private var viewModel: StreamSessionViewModel
   @StateObject private var voice = GlassifAIRealtimeSession()
@@ -11,7 +10,7 @@ struct StreamSessionView: View {
   @AppStorage(CaptureSource.defaultsKey) private var captureSourceRaw = CaptureSource.iPhoneCamera.rawValue
   @State private var glassesAutoStarted = false
   @State private var glassesRegistered = false
-  @State private var gestureSession: GlassesGestureSession?
+  @State private var gestures = GlassesGestureInterpreter()
   @Environment(\.scenePhase) private var scenePhase
 
   private var captureSource: CaptureSource {
@@ -24,6 +23,10 @@ struct StreamSessionView: View {
       ("Glasses unavailable", "Use the iPhone camera or try again on a supported device.")
     case .permissionNeeded:
       ("Permission needed", "Allow camera access for GlassifAI in the Meta AI app.")
+    case .localNetworkPermissionNeeded:
+      ("Local network access needed", "Allow Local Network access for GlassifAI in iPhone Settings.")
+    case .glassesUpdateNeeded:
+      ("Glasses update needed", "Check for glasses and Device Access Toolkit updates in the Meta AI app.")
     case .hingesClosed:
       ("Glasses folded", "Open the hinges to begin seeing through your glasses.")
     case .reconnecting:
@@ -34,7 +37,6 @@ struct StreamSessionView: View {
   }
 
   init(wearables: WearablesInterface?, wearablesVM: WearablesViewModel?) {
-    self.wearables = wearables
     self.wearablesViewModel = wearablesVM
     self._viewModel = StateObject(wrappedValue: StreamSessionViewModel(wearables: wearables))
   }
@@ -63,28 +65,39 @@ struct StreamSessionView: View {
     .task {
       camera.onVisionJPEG = { jpeg in voice.submitVisionJPEG(jpeg) }
       viewModel.onVisionJPEG = { jpeg in voice.submitVisionJPEG(jpeg) }
-      if gestureSession == nil, let wearables {
-        gestureSession = GlassesGestureSession(wearables: wearables)
-      }
       glassesRegistered =
         wearablesViewModel?.registrationState == .registered ||
         wearablesViewModel?.hasMockDevice == true
       await activateCaptureSource()
-      await updateGestureSession()
     }
     .onChange(of: captureSourceRaw) { _, _ in
       glassesAutoStarted = false
+      gestures.reset()
       Task {
-        await gestureSession?.stop()
         await voice.stop()
         await activateCaptureSource()
       }
     }
-    .onChange(of: voice.state) { _, _ in
-      Task { await updateGestureSession() }
+    .onChange(of: voice.isActive) { _, isActive in
+      gestures.reset()
+      if isActive, captureSource == .glasses, let state = viewModel.cameraStreamState {
+        _ = gestures.receive(state)
+      }
     }
-    .onChange(of: wearablesViewModel?.devices.first) { _, _ in
-      Task { await updateGestureSession() }
+    .onChange(of: viewModel.cameraStreamState) { _, state in
+      guard captureSource == .glasses, voice.isActive, let state else { return }
+      switch gestures.receive(state) {
+      case .toggleMicrophoneMute:
+        voice.toggleMicrophoneMuted()
+      case .endCall:
+        Task { await voice.stop() }
+      case nil:
+        break
+      }
+    }
+    .onChange(of: viewModel.hasActiveDevice) { _, available in
+      guard available, captureSource == .glasses, !viewModel.isStreaming else { return }
+      Task { await activateCaptureSource() }
     }
     .onChange(of: scenePhase) { _, phase in
       guard phase == .active, captureSource == .glasses else { return }
@@ -92,11 +105,10 @@ struct StreamSessionView: View {
       Task { await activateCaptureSource() }
     }
     .onDisappear {
+      viewModel.stopSession()
       Task {
-        await gestureSession?.stop()
         await voice.stop()
         await camera.stop()
-        if viewModel.isStreaming { await viewModel.stopSession() }
       }
     }
     .alert("Camera unavailable", isPresented: $viewModel.showError) {
@@ -106,36 +118,10 @@ struct StreamSessionView: View {
     }
   }
 
-  private func updateGestureSession() async {
-    guard captureSource == .glasses,
-          voice.isActive,
-          let gestureSession,
-          let deviceId = wearablesViewModel?.devices.first ?? wearables?.devices.first else {
-      await gestureSession?.stop()
-      return
-    }
-
-    await gestureSession.start(
-      deviceId: deviceId,
-      onTap: {
-        voice.toggleMicrophoneMuted()
-        NSLog(
-          "[GlassifAI] glasses temple tap: microphone %@",
-          voice.isMicrophoneMuted ? "muted" : "live")
-      },
-      onStop: {
-        Task { @MainActor in
-          if voice.isActive {
-            await voice.stop()
-          }
-        }
-      })
-  }
-
   private func activateCaptureSource() async {
     if captureSource == .iPhoneCamera {
       glassesAutoStarted = false
-      if viewModel.isStreaming { await viewModel.stopSession() }
+      viewModel.stopSession()
       await camera.start()
       return
     }
@@ -145,13 +131,17 @@ struct StreamSessionView: View {
           wearablesViewModel.registrationState == .registered ||
             glassesRegistered ||
             wearablesViewModel.hasMockDevice else { return }
-    guard !glassesAutoStarted else { return }
+    guard !glassesAutoStarted, !viewModel.isStreaming else { return }
     glassesAutoStarted = true
     for _ in 0..<20 {
+      guard captureSource == .glasses, !Task.isCancelled else { break }
       await viewModel.handleStartStreaming()
-      if viewModel.isStreaming || captureSource != .glasses { break }
+      if viewModel.isStreaming || viewModel.glassesIssue == .glassesUpdateNeeded ||
+        viewModel.glassesIssue == .permissionNeeded || viewModel.glassesIssue == .localNetworkPermissionNeeded {
+        break
+      }
       try? await Task.sleep(nanoseconds: 3_000_000_000)
     }
-    if !viewModel.isStreaming { glassesAutoStarted = false }
+    glassesAutoStarted = false
   }
 }

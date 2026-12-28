@@ -62,10 +62,12 @@ class StreamSessionViewModel: ObservableObject {
   @Published var capturedPhoto: UIImage?
   @Published var showPhotoPreview: Bool = false
 
-  // The core DAT SDK StreamSession - handles all streaming operations.
-  // nil when the Wearables SDK is unavailable (simulator, or a build without
-  // glasses); the iPhone camera path never touches it.
-  private var streamSession: StreamSession?
+  @Published private(set) var cameraStreamState: StreamState?
+  private var deviceSession: DeviceSession?
+  private var camera: MWDATCamera.Camera?
+  private var sessionTask: Task<Void, Never>?
+  private var sessionErrorToken: AnyListenerToken?
+  private var permissionRequest: UUID?
   // Listener tokens are used to manage DAT SDK event subscriptions
   private var stateListenerToken: AnyListenerToken?
   private var videoFrameListenerToken: AnyListenerToken?
@@ -88,20 +90,10 @@ class StreamSessionViewModel: ObservableObject {
       // Let the SDK auto-select from available devices
       let selector = AutoDeviceSelector(wearables: wearables)
       self.deviceSelector = selector
-      // 720x1280 rather than 360x640. At the low tier, printed text is a few
-      // pixels tall before JPEG compression halves it again -- the model could
-      // read a receipt's header and total but nothing smaller. Must match
-      // `selectedResolution` below; the two are set independently.
-      let config = StreamSessionConfig(
-        videoCodec: VideoCodec.raw,
-        resolution: StreamingResolution.high,
-        frameRate: 24)
-      streamSession = StreamSession(streamSessionConfig: config, deviceSelector: selector)
-
       // Monitor device availability
-      deviceMonitorTask = Task { @MainActor in
+      deviceMonitorTask = Task { @MainActor [weak self] in
         for await device in selector.activeDeviceStream() {
-          self.hasActiveDevice = device != nil
+          self?.hasActiveDevice = device != nil
         }
       }
     } else {
@@ -109,7 +101,12 @@ class StreamSessionViewModel: ObservableObject {
     }
 
     setupVideoDecoder()
-    attachListeners()
+  }
+
+  deinit {
+    deviceMonitorTask?.cancel()
+    sessionTask?.cancel()
+    deviceSession?.stop()
   }
 
   /// Latest glasses view, compressed at most once per second for the
@@ -146,35 +143,31 @@ class StreamSessionViewModel: ObservableObject {
     onVisionJPEG?(jpeg)
   }
 
-  /// Recreate the StreamSession with the current selectedResolution.
-  /// Only call when not actively streaming.
+  /// Use the selected resolution the next time the camera starts.
   func updateResolution(_ resolution: StreamingResolution) {
-    guard !isStreaming, let deviceSelector else { return }
+    guard !isStreaming, deviceSelector != nil else { return }
     selectedResolution = resolution
-    let config = StreamSessionConfig(
-      videoCodec: VideoCodec.raw,
-      resolution: resolution,
-      frameRate: 24)
-    streamSession = StreamSession(streamSessionConfig: config, deviceSelector: deviceSelector)
-    attachListeners()
     NSLog("[Stream] Resolution changed to %@", resolutionLabel)
   }
 
-  private func attachListeners() {
-    guard let streamSession else { return }
-    // Subscribe to session state changes using the DAT SDK listener pattern
-    stateListenerToken = streamSession.statePublisher.listen { [weak self] state in
-      Task { @MainActor [weak self] in
-        self?.updateStatusFromState(state)
+  private func attachListeners(to stream: MWDATCamera.Stream) {
+    stateListenerToken = stream.statePublisher.listen { [weak self, weak stream] state in
+      Task { @MainActor [weak self, weak stream] in
+        guard let self, let stream, self.camera?.stream === stream else { return }
+        if state == .stopped {
+          if stream.state == .stopped { self.endSession(reportingStop: true) }
+        } else {
+          self.updateStatusFromState(state)
+        }
       }
     }
 
     // Subscribe to video frames from the device camera
     // This callback fires whether the app is in the foreground or background,
     // enabling continuous streaming even when the screen is locked.
-    videoFrameListenerToken = streamSession.videoFramePublisher.listen { [weak self] videoFrame in
-      Task { @MainActor [weak self] in
-        guard let self else { return }
+    videoFrameListenerToken = stream.videoFramePublisher.listen { [weak self, weak stream] videoFrame in
+      Task { @MainActor [weak self, weak stream] in
+        guard let self, let stream, self.camera?.stream === stream else { return }
 
         let isInBackground = UIApplication.shared.applicationState == .background
 
@@ -224,9 +217,9 @@ class StreamSessionViewModel: ObservableObject {
     }
 
     // Subscribe to streaming errors
-    errorListenerToken = streamSession.errorPublisher.listen { [weak self] error in
-      Task { @MainActor [weak self] in
-        guard let self else { return }
+    errorListenerToken = stream.errorPublisher.listen { [weak self, weak stream] error in
+      Task { @MainActor [weak self, weak stream] in
+        guard let self, let stream, self.camera?.stream === stream else { return }
         // One voice: glasses-state conditions render as placeholder text on
         // the call screen, never as alert dialogs. Sleeping/absent glasses are
         // a plain wait; everything else maps to a typed issue.
@@ -237,18 +230,18 @@ class StreamSessionViewModel: ObservableObject {
           self.glassesIssue = .hingesClosed
         case .permissionDenied:
           self.glassesIssue = .permissionNeeded
+        case .localNetworkPermissionDenied:
+          self.glassesIssue = .localNetworkPermissionNeeded
         default:
           self.glassesIssue = .reconnecting
         }
       }
     }
 
-    updateStatusFromState(streamSession.state)
-
     // Subscribe to photo capture events
-    photoDataListenerToken = streamSession.photoDataPublisher.listen { [weak self] photoData in
-      Task { @MainActor [weak self] in
-        guard let self else { return }
+    photoDataListenerToken = stream.photoDataPublisher.listen { [weak self, weak stream] photoData in
+      Task { @MainActor [weak self, weak stream] in
+        guard let self, let stream, self.camera?.stream === stream else { return }
         guard let uiImage = UIImage(data: photoData.data) else { return }
         self.capturedPhoto = uiImage
         self.showPhotoPreview = true
@@ -261,6 +254,8 @@ class StreamSessionViewModel: ObservableObject {
   enum GlassesIssue: Equatable {
     case sdkUnavailable
     case permissionNeeded
+    case localNetworkPermissionNeeded
+    case glassesUpdateNeeded
     case hingesClosed
     case reconnecting
   }
@@ -268,25 +263,29 @@ class StreamSessionViewModel: ObservableObject {
   @Published var glassesIssue: GlassesIssue?
 
   func handleStartStreaming() async {
+    guard deviceSession == nil, permissionRequest == nil, !Task.isCancelled else { return }
     glassesIssue = nil
     guard let wearables else {
       glassesIssue = .sdkUnavailable
       return
     }
-    let permission = Permission.camera
+    let request = UUID()
+    permissionRequest = request
+    defer {
+      if permissionRequest == request { permissionRequest = nil }
+    }
+
     do {
-      let status = try await wearables.checkPermissionStatus(permission)
-      if status == .granted {
-        await startSession()
-        return
+      var status = try await wearables.checkPermissionStatus(.camera)
+      guard permissionRequest == request, !Task.isCancelled else { return }
+      if status != .granted {
+        status = try await wearables.requestPermission(.camera)
+        guard permissionRequest == request, !Task.isCancelled else { return }
       }
-      let requestStatus = try await wearables.requestPermission(permission)
-      if requestStatus == .granted {
-        await startSession()
-        return
-      }
-      glassesIssue = .permissionNeeded
+      if status == .granted { startSession() }
+      else { glassesIssue = .permissionNeeded }
     } catch {
+      guard permissionRequest == request, !Task.isCancelled else { return }
       // Sleeping or out-of-range glasses are a wait state, not an error.
       let text = String(describing: error).lowercased()
       if text.contains("powered off") || text.contains("disconnected") || text.contains("no device") {
@@ -298,17 +297,92 @@ class StreamSessionViewModel: ObservableObject {
     }
   }
 
-  func startSession() async {
-    await streamSession?.start()
+  private func startSession() {
+    guard let wearables, let deviceSelector, deviceSession == nil else { return }
+    do throws(DeviceSessionError) {
+      let session = try wearables.createSession(deviceSelector: deviceSelector)
+      deviceSession = session
+      streamingStatus = .waiting
+      let states = session.stateStream()
+      sessionTask = Task { @MainActor [weak self, weak session] in
+        for await state in states {
+          guard let self, let session, self.deviceSession === session else { return }
+          switch state {
+          case .started:
+            self.startCamera(on: session)
+          case .stopped:
+            self.endSession(reportingStop: true)
+            return
+          case .idle, .starting, .paused, .stopping:
+            continue
+          }
+        }
+      }
+      sessionErrorToken = session.errorPublisher.listen { [weak self, weak session] error in
+        Task { @MainActor [weak self, weak session] in
+          guard let self, let session, self.deviceSession === session else { return }
+          self.handleSessionError(error)
+        }
+      }
+      try session.start()
+    } catch {
+      handleSessionError(error)
+    }
   }
 
-  private func showError(_ message: String) {
-    errorMessage = message
-    showError = true
+  private func startCamera(on session: DeviceSession) {
+    guard camera == nil else { return }
+    let configuration = StreamConfiguration(
+      videoCodec: .raw, resolution: selectedResolution, frameRate: 24)
+    do {
+      guard let camera = try session.addCamera(config: configuration) else {
+        glassesIssue = .reconnecting
+        endSession(reportingStop: true)
+        return
+      }
+      self.camera = camera
+      attachListeners(to: camera.stream)
+      camera.stream.start()
+    } catch {
+      handleSessionError(error)
+    }
   }
 
-  func stopSession() async {
-    await streamSession?.stop()
+  private func handleSessionError(_ error: DeviceSessionError) {
+    NSLog("[Stream] Glasses session failed: %@", error.description)
+    switch error {
+    case .noEligibleDevice, .deviceNotWorn:
+      glassesIssue = nil
+    case .datAppOnTheGlassesUpdateRequired, .insufficientSDKVersion, .dwaOutOfStuRange:
+      glassesIssue = .glassesUpdateNeeded
+    default:
+      glassesIssue = .reconnecting
+    }
+    endSession(reportingStop: true)
+  }
+
+  func stopSession() {
+    endSession(reportingStop: false)
+  }
+
+  private func endSession(reportingStop: Bool) {
+    permissionRequest = nil
+    sessionTask?.cancel()
+    sessionTask = nil
+    sessionErrorToken = nil
+    stateListenerToken = nil
+    videoFrameListenerToken = nil
+    errorListenerToken = nil
+    photoDataListenerToken = nil
+    camera?.stop()
+    camera = nil
+    deviceSession?.stop()
+    deviceSession = nil
+    cameraStreamState = reportingStop ? .stopped : nil
+    currentVideoFrame = nil
+    hasReceivedFirstFrame = false
+    streamingStatus = .stopped
+    videoDecoder.invalidateSession()
   }
 
   func dismissError() {
@@ -317,7 +391,7 @@ class StreamSessionViewModel: ObservableObject {
   }
 
   func capturePhoto() {
-    streamSession?.capturePhoto(format: .jpeg)
+    camera?.stream.capturePhoto(format: .jpeg)
   }
 
   func dismissPhotoPreview() {
@@ -325,8 +399,9 @@ class StreamSessionViewModel: ObservableObject {
     capturedPhoto = nil
   }
 
-  private func updateStatusFromState(_ state: StreamSessionState) {
+  private func updateStatusFromState(_ state: StreamState) {
     NSLog("[GlassifAI] glasses stream state: %@", String(describing: state))
+    cameraStreamState = state
     switch state {
     case .stopped:
       currentVideoFrame = nil
@@ -339,26 +414,4 @@ class StreamSessionViewModel: ObservableObject {
     }
   }
 
-  private func formatStreamingError(_ error: StreamSessionError) -> String {
-    switch error {
-    case .internalError:
-      return "An internal error occurred. Please try again."
-    case .deviceNotFound:
-      return "Device not found. Please ensure your device is connected."
-    case .deviceNotConnected:
-      return "Device not connected. Please check your connection and try again."
-    case .timeout:
-      return "The operation timed out. Please try again."
-    case .videoStreamingError:
-      return "Video streaming failed. Please try again."
-    case .audioStreamingError:
-      return "Audio streaming failed. Please try again."
-    case .permissionDenied:
-      return "Camera permission denied. Please grant permission in Settings."
-    case .hingesClosed:
-      return "The hinges on the glasses were closed. Please open the hinges and try again."
-    @unknown default:
-      return "An unknown streaming error occurred."
-    }
-  }
 }

@@ -108,24 +108,24 @@ class WearablesViewModel: ObservableObject {
   func connectGlasses() {
     guard registrationState != .registering else { return }
     Task { @MainActor in
-      do {
+      do throws(RegistrationError) {
         try await wearables.startRegistration()
-      } catch let error as RegistrationError {
-        showError(error.description)
       } catch {
-        showError(error.localizedDescription)
+        if error == .unauthorized {
+          showError("Enable Developer Mode in the Meta AI app before connecting this build.")
+        } else {
+          showError(error.description)
+        }
       }
     }
   }
 
   func disconnectGlasses() {
     Task { @MainActor in
-      do {
+      do throws(UnregistrationError) {
         try await wearables.startUnregistration()
-      } catch let error as UnregistrationError {
-        showError(error.description)
       } catch {
-        showError(error.localizedDescription)
+        showError(error.description)
       }
     }
   }

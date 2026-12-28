@@ -7,6 +7,7 @@
  */
 
 import Foundation
+import MWDATCamera
 import MWDATCore
 import MWDATMockDevice
 import SwiftUI
@@ -17,31 +18,32 @@ import XCTest
 @MainActor
 class ViewModelIntegrationTests: XCTestCase {
 
-  private var mockDevice: MockRaybanMeta?
   private var cameraKit: MockCameraKit?
 
   override func setUp() async throws {
     try await super.setUp()
-    try? Wearables.configure()
+    do {
+      try Wearables.configure()
+    } catch WearablesError.alreadyConfigured {
+      // The host app configures DAT before XCTest starts.
+    }
 
     // Pair mock device and set up camera kit
-    let pairedMockDevice = MockDeviceKit.shared.pairRaybanMeta()
-    mockDevice = pairedMockDevice
-    cameraKit = pairedMockDevice.getCameraKit()
+    MockDeviceKit.shared.enable()
+    let pairedMockDevice = try MockDeviceKit.shared.pairGlasses(model: .metaGlasses)
+    cameraKit = pairedMockDevice.services.camera
 
     // Power on and unfold the device to make it available
     pairedMockDevice.powerOn()
     pairedMockDevice.unfold()
+    pairedMockDevice.don()
 
     // Wait for device to be available in Wearables
     try await Task.sleep(nanoseconds: 1_000_000_000)
   }
 
   override func tearDown() async throws {
-    MockDeviceKit.shared.pairedDevices.forEach { mockDevice in
-      MockDeviceKit.shared.unpairDevice(mockDevice)
-    }
-    mockDevice = nil
+    await MockDeviceKit.shared.disable()
     cameraKit = nil
     try await super.tearDown()
   }
@@ -60,7 +62,7 @@ class ViewModelIntegrationTests: XCTestCase {
     }
 
     // Setup camera feed
-    await camera.setCameraFeed(fileURL: videoURL)
+    camera.setCameraFeed(fileURL: videoURL)
 
     let viewModel = StreamSessionViewModel(wearables: Wearables.shared)
 
@@ -83,7 +85,7 @@ class ViewModelIntegrationTests: XCTestCase {
     XCTAssertTrue([.streaming, .waiting].contains(viewModel.streamingStatus))
 
     // Stop streaming
-    await viewModel.stopSession()
+    viewModel.stopSession()
 
     // Wait for session to stop
     try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -112,8 +114,8 @@ class ViewModelIntegrationTests: XCTestCase {
     }
 
     // Setup camera feed
-    await camera.setCameraFeed(fileURL: videoURL)
-    await camera.setCapturedImage(fileURL: imageURL)
+    camera.setCameraFeed(fileURL: videoURL)
+    camera.setCapturedImage(fileURL: imageURL)
 
     let viewModel = StreamSessionViewModel(wearables: Wearables.shared)
 
@@ -149,7 +151,7 @@ class ViewModelIntegrationTests: XCTestCase {
     XCTAssertFalse(viewModel.showPhotoPreview)
     XCTAssertNil(viewModel.capturedPhoto)
 
-    await viewModel.stopSession()
+    viewModel.stopSession()
     try await Task.sleep(nanoseconds: 1_000_000_000)
 
     XCTAssertFalse(viewModel.isStreaming)
@@ -161,16 +163,16 @@ final class GlassesGestureInterpreterTests: XCTestCase {
   func testRunningPausedTransitionsToggleMicrophoneMute() {
     var interpreter = GlassesGestureInterpreter()
 
-    XCTAssertNil(interpreter.receive(.waitingForDevice))
-    XCTAssertNil(interpreter.receive(.running))
+    XCTAssertNil(interpreter.receive(.starting))
+    XCTAssertNil(interpreter.receive(.streaming))
     XCTAssertEqual(interpreter.receive(.paused), .toggleMicrophoneMute)
-    XCTAssertEqual(interpreter.receive(.running), .toggleMicrophoneMute)
+    XCTAssertEqual(interpreter.receive(.streaming), .toggleMicrophoneMute)
   }
 
   func testStopAfterActiveSessionEndsCallOnce() {
     var interpreter = GlassesGestureInterpreter()
 
-    XCTAssertNil(interpreter.receive(.running))
+    XCTAssertNil(interpreter.receive(.streaming))
     XCTAssertEqual(interpreter.receive(.stopped), .endCall)
     XCTAssertNil(interpreter.receive(.stopped))
   }
@@ -179,6 +181,6 @@ final class GlassesGestureInterpreterTests: XCTestCase {
     var interpreter = GlassesGestureInterpreter()
 
     XCTAssertNil(interpreter.receive(.stopped))
-    XCTAssertNil(interpreter.receive(.unknown))
+    XCTAssertNil(interpreter.receive(.waitingForDevice))
   }
 }
